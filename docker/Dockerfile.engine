@@ -1,0 +1,69 @@
+# =============================================================================
+# Multi-stage build for Trading Engine (C++ core + Python gateway)
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Stage 1: Build C++ engine
+# -----------------------------------------------------------------------------
+FROM gcc:13 AS builder
+
+# Install build dependencies
+RUN apt-get update && apt-get install -y \
+    cmake \
+    python3-dev \
+    python3-pip \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install pybind11
+RUN pip3 install pybind11 --break-system-packages
+
+WORKDIR /app
+
+# Copy C++ source
+COPY cpp_core/ ./cpp_core/
+
+# Build the engine
+WORKDIR /app/cpp_core
+RUN mkdir -p build && cd build && \
+    cmake .. \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_TESTS=OFF \
+        -DBUILD_PYTHON=ON \
+        -DENABLE_LTO=ON \
+    && make -j$(nproc)
+
+# -----------------------------------------------------------------------------
+# Stage 2: Runtime image
+# -----------------------------------------------------------------------------
+FROM python:3.11-slim
+
+# Install runtime dependencies
+RUN apt-get update && apt-get install -y \
+    libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Copy the compiled Python module
+COPY --from=builder /app/cpp_core/build/trading_engine*.so ./
+
+# Copy Python gateway
+COPY gateway/ ./gateway/
+
+# Install Python dependencies
+RUN pip install --no-cache-dir -r gateway/requirements.txt
+
+# Environment variables
+ENV PYTHONPATH=/app
+ENV PYTHONUNBUFFERED=1
+
+# Expose port
+EXPOSE 8000
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:8000/health || exit 1
+
+# Run the gateway
+CMD ["uvicorn", "gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
